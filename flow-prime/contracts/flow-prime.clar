@@ -17,6 +17,8 @@
 (define-constant ERR-BATCH-SIZE-EXCEEDED (err u112))
 (define-constant ERR-YIELD-VAULT-LOCKED (err u113))
 (define-constant ERR-CROSS-CHAIN-FAILURE (err u114))
+(define-constant ERR-MARKET-NOT-RESOLVED (err u115))
+(define-constant ERR-ALREADY-RESOLVED (err u116))
 
 ;; Contract Constants
 (define-constant CONTRACT-OWNER tx-sender)
@@ -26,6 +28,8 @@
 (define-constant BASE-FEE-RATE u300) ;; 3%
 (define-constant GOVERNANCE-THRESHOLD u1000000)
 (define-constant REPUTATION-SCALING-FACTOR u10000)
+(define-constant PRIME-MINT-RATE u100) ;; 1 PRIME per 100 FLOW staked
+(define-constant YIELD-BASE-RATE u500) ;; 5% base yield
 
 ;; Data Variables
 (define-data-var contract-active bool true)
@@ -72,7 +76,7 @@
     prime-tokens-minted: uint,
     yield-accumulated: uint,
     stop-loss-trigger: (optional uint),
-    hedge-positions: (list 3 uint)
+    is-active: bool
   }
 )
 
@@ -122,7 +126,6 @@
     owner: principal,
     total-deposited: uint,
     current-yield: uint,
-    strategy-allocations: (list 10 uint),
     auto-compound: bool,
     risk-level: uint,
     lock-period: uint
@@ -143,15 +146,60 @@
   }
 )
 
-;; Batch Processing Queue
-(define-map batch-operations
-  { batch-id: uint }
-  {
-    operations: (list 50 uint),
-    status: (string-ascii 20),
-    gas-optimized: bool,
-    priority-level: uint
-  }
+;; Helper Functions
+
+(define-private (calculate-prime-mint (stake-amount uint) (confidence uint))
+  (/ (* stake-amount confidence) (* PRIME-MINT-RATE u100))
+)
+
+(define-private (calculate-liquidity-share (amount uint) (total-liquidity uint))
+  (if (is-eq total-liquidity u0)
+    u10000 ;; 100% if first provider
+    (/ (* amount u10000) total-liquidity)
+  )
+)
+
+(define-private (calculate-yield (stake-amount uint) (blocks-elapsed uint) (reputation-multiplier uint))
+  (let
+    (
+      (base-yield (/ (* stake-amount YIELD-BASE-RATE blocks-elapsed) (* u10000 u144))) ;; Daily yield
+      (reputation-bonus (/ (* base-yield reputation-multiplier) u10000))
+    )
+    (+ base-yield reputation-bonus)
+  )
+)
+
+(define-private (get-user-reputation-multiplier (user principal))
+  (match (map-get? user-reputation-scores { user: user })
+    reputation (get yield-multiplier reputation)
+    u10000 ;; Default multiplier
+  )
+)
+
+;; Token Transfer Functions
+
+(define-private (transfer-flow (sender principal) (recipient principal) (amount uint))
+  (let
+    (
+      (sender-balance (default-to u0 (get balance (map-get? user-flow-balances { user: sender }))))
+      (recipient-balance (default-to u0 (get balance (map-get? user-flow-balances { user: recipient }))))
+    )
+    (asserts! (>= sender-balance amount) ERR-INSUFFICIENT-BALANCE)
+    (map-set user-flow-balances { user: sender } { balance: (- sender-balance amount) })
+    (map-set user-flow-balances { user: recipient } { balance: (+ recipient-balance amount) })
+    (ok amount)
+  )
+)
+
+(define-private (mint-prime-tokens (recipient principal) (amount uint))
+  (let
+    (
+      (current-balance (default-to u0 (get balance (map-get? user-prime-balances { user: recipient }))))
+    )
+    (map-set user-prime-balances { user: recipient } { balance: (+ current-balance amount) })
+    (var-set total-prime-minted (+ (var-get total-prime-minted) amount))
+    (ok amount)
+  )
 )
 
 ;; Administrative Functions
@@ -211,7 +259,7 @@
     (asserts! (> duration-blocks u144) ERR-PREDICTION-EXPIRED) ;; At least 24 hours
     
     ;; Transfer initial liquidity
-    (try! (transfer-flow tx-sender (as-contract tx-sender) initial-liquidity))
+    (unwrap! (transfer-flow tx-sender (as-contract tx-sender) initial-liquidity) ERR-INSUFFICIENT-BALANCE)
     
     ;; Create market
     (map-set markets
@@ -268,7 +316,7 @@
         ) ERR-INVALID-OUTCOME)
         
         ;; Transfer stake
-        (try! (transfer-flow tx-sender (as-contract tx-sender) stake-amount))
+        (unwrap! (transfer-flow tx-sender (as-contract tx-sender) stake-amount) ERR-INSUFFICIENT-BALANCE)
         
         ;; Create position
         (map-set positions
@@ -283,12 +331,12 @@
             prime-tokens-minted: prime-tokens,
             yield-accumulated: u0,
             stop-loss-trigger: stop-loss-value,
-            hedge-positions: (list)
+            is-active: true
           }
         )
         
         ;; Mint PRIME tokens
-        (try! (mint-prime-tokens tx-sender prime-tokens))
+        (unwrap! (mint-prime-tokens tx-sender prime-tokens) ERR-INVALID-AMOUNT)
         
         ;; Update market liquidity
         (map-set markets
@@ -309,7 +357,163 @@
 (define-public (provide-liquidity (market-id uint) (amount uint))
   (let
     (
-      (current-liquidity (get-market-liquidity market-id))
+      (market-data (unwrap! (map-get? markets { market-id: market-id }) ERR-MARKET-NOT-FOUND))
+      (current-liquidity (get total-liquidity market-data))
       (share-percentage (calculate-liquidity-share amount current-liquidity))
     )
-    (asserts! (
+    (asserts! (var-get contract-active) ERR-NOT-AUTHORIZED)
+    (asserts! (>= amount MIN-PREDICTION-AMOUNT) ERR-INVALID-AMOUNT)
+    (asserts! (get is-active market-data) ERR-MARKET-CLOSED)
+    
+    ;; Transfer liquidity
+    (unwrap! (transfer-flow tx-sender (as-contract tx-sender) amount) ERR-INSUFFICIENT-BALANCE)
+    
+    ;; Update liquidity provider
+    (map-set liquidity-providers
+      { provider: tx-sender, market-id: market-id }
+      {
+        amount-provided: amount,
+        share-percentage: share-percentage,
+        rewards-earned: u0,
+        entry-block: block-height,
+        volatility-bonus: u0
+      }
+    )
+    
+    ;; Update market liquidity
+    (map-set markets
+      { market-id: market-id }
+      (merge market-data { total-liquidity: (+ current-liquidity amount) })
+    )
+    
+    (ok share-percentage)
+  )
+)
+
+(define-public (resolve-market (market-id uint) (final-outcome uint))
+  (let
+    (
+      (market-data (unwrap! (map-get? markets { market-id: market-id }) ERR-MARKET-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (>= block-height (get expiration-block market-data)) ERR-PREDICTION-EXPIRED)
+    (asserts! (is-none (get resolution-value market-data)) ERR-ALREADY-RESOLVED)
+    (asserts! (and
+      (>= final-outcome (get outcome-range-min market-data))
+      (<= final-outcome (get outcome-range-max market-data))
+    ) ERR-INVALID-OUTCOME)
+    
+    ;; Update market with resolution
+    (map-set markets
+      { market-id: market-id }
+      (merge market-data { 
+        resolution-value: (some final-outcome),
+        is-active: false
+      })
+    )
+    
+    (ok final-outcome)
+  )
+)
+
+(define-public (claim-winnings (position-id uint))
+  (let
+    (
+      (position-data (unwrap! (map-get? positions { position-id: position-id }) ERR-POSITION-NOT-FOUND))
+      (market-data (unwrap! (map-get? markets { market-id: (get market-id position-data) }) ERR-MARKET-NOT-FOUND))
+      (resolution-value (unwrap! (get resolution-value market-data) ERR-MARKET-NOT-RESOLVED))
+      (stake-amount (get amount-staked position-data))
+      (predicted-outcome (get predicted-outcome position-data))
+      (accuracy-bonus (if (is-eq predicted-outcome resolution-value) u2000 u0)) ;; 20% bonus for exact match
+      (reputation-multiplier (get-user-reputation-multiplier (get owner position-data)))
+      (blocks-elapsed (- block-height (get creation-block position-data)))
+      (yield-earned (calculate-yield stake-amount blocks-elapsed reputation-multiplier))
+      (total-payout (+ stake-amount accuracy-bonus yield-earned))
+    )
+    (asserts! (is-eq tx-sender (get owner position-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (get is-active position-data) ERR-POSITION-NOT-FOUND)
+    
+    ;; Transfer winnings
+    (unwrap! (transfer-flow (as-contract tx-sender) tx-sender total-payout) ERR-INSUFFICIENT-BALANCE)
+    
+    ;; Mark position as inactive
+    (map-set positions
+      { position-id: position-id }
+      (merge position-data { 
+        is-active: false,
+        yield-accumulated: yield-earned
+      })
+    )
+    
+    ;; Update user reputation if prediction was accurate
+    (if (> accuracy-bonus u0)
+      (unwrap! (update-user-reputation tx-sender true) ERR-INVALID-AMOUNT)
+      (unwrap! (update-user-reputation tx-sender false) ERR-INVALID-AMOUNT)
+    )
+    
+    (ok total-payout)
+  )
+)
+
+(define-private (update-user-reputation (user principal) (successful bool))
+  (let
+    (
+      (current-rep (default-to 
+        { accuracy-score: u5000, total-predictions: u0, successful-predictions: u0, 
+          governance-power: u0, fee-discount: u0, yield-multiplier: u10000 }
+        (map-get? user-reputation-scores { user: user })
+      ))
+      (new-total (+ (get total-predictions current-rep) u1))
+      (new-successful (if successful 
+        (+ (get successful-predictions current-rep) u1)
+        (get successful-predictions current-rep)
+      ))
+      (new-accuracy (if (> new-total u0) (/ (* new-successful u10000) new-total) u0))
+    )
+    (map-set user-reputation-scores
+      { user: user }
+      (merge current-rep {
+        total-predictions: new-total,
+        successful-predictions: new-successful,
+        accuracy-score: new-accuracy,
+        yield-multiplier: (+ u10000 (/ new-accuracy u2)) ;; Bonus yield for accurate predictors
+      })
+    )
+    (ok new-accuracy)
+  )
+)
+
+;; Read-only functions
+
+(define-read-only (get-market-info (market-id uint))
+  (map-get? markets { market-id: market-id })
+)
+
+(define-read-only (get-position-info (position-id uint))
+  (map-get? positions { position-id: position-id })
+)
+
+(define-read-only (get-user-flow-balance (user principal))
+  (default-to u0 (get balance (map-get? user-flow-balances { user: user })))
+)
+
+(define-read-only (get-user-prime-balance (user principal))
+  (default-to u0 (get balance (map-get? user-prime-balances { user: user })))
+)
+
+(define-read-only (get-user-reputation (user principal))
+  (map-get? user-reputation-scores { user: user })
+)
+
+(define-read-only (get-contract-stats)
+  {
+    active: (var-get contract-active),
+    total-markets: (- (var-get next-market-id) u1),
+    total-positions: (- (var-get next-position-id) u1),
+    total-prime-supply: (var-get total-prime-minted),
+    global-liquidity: (var-get global-liquidity-pool)
+  }
+)
+
+;; Initialization - Fund initial user with test tokens
+(map-set user-flow-balances { user: CONTRACT-OWNER } { balance: u1000000 })
